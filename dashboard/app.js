@@ -120,6 +120,7 @@
     app.appendChild(stats());
     app.appendChild(modelStrip());
     app.appendChild(checksStrip());
+    if (state.lane === 'pre-token' || state.lane === 'all') app.appendChild(evStrip());
     if (state.showModel) app.appendChild(modelPanel());
     app.appendChild(laneTabs());
     app.appendChild(controls());
@@ -148,9 +149,9 @@
       ['Board', DATA.board_size + ' rows'],
       ['Pre-token lane', DATA.lane_sizes['pre-token'] + ' launches'],
       ['Live lane', DATA.lane_sizes.live + ' trading'],
-      ['Product lane', DATA.lane_sizes.product + ' wrapped / staked / bridged'],
-      ['Model peers', fit.live_peers + ' live protocols'],
-      ['Blend holdout error', 'median ' + fit.blend_median_ape_pct + '% (out-of-sample)'],
+      ['Product lane', DATA.lane_sizes.product + ' products'],
+      ['Model peers', fit.live_peers + ' live'],
+      ['Blend holdout error', fit.blend_median_ape_pct + '% median APE'],
     ];
     if (top) items.push(['Top pre-token', top.name + ' · ' + fmtUsd(top.implied_value_usd)]);
     var wrap = el('div', { class: 'stats' });
@@ -189,6 +190,153 @@
       ' · page recompute matches board.json ' + c.recompute_matches + ' ✓' +
       ' · every farm plan 3–12 steps with cost + time ' + (c.farm_steps_ok ? '✓' : '✗');
     return el('div', { class: 'checks-strip' }, el('span', { text: text }));
+  }
+
+  // One labelled horizontal bar: name, track with fill, value. Widths are percentages.
+  function hbarRow(label, valueText, pct, cls, onclick) {
+    var row = el('div', { class: 'hbar' + (onclick ? ' hbar-click' : '') },
+      el('span', { class: 'hbar-label', text: label }),
+      el('span', { class: 'hbar-track' }, el('span', { class: 'hbar-fill ' + (cls || ''), style: 'width:' + Math.max(1, Math.min(100, pct)) + '%' })),
+      el('span', { class: 'hbar-value', text: valueText }));
+    if (onclick) row.addEventListener('click', onclick);
+    return row;
+  }
+
+  // The five pre-token protocols with the highest expected value, as bars.
+  function evStrip() {
+    var top = DATA.rows
+      .filter(function (r) { return r.lane === 'pre-token' && r.expected_value_usd !== null; })
+      .sort(function (a, b) { return b.expected_value_usd - a.expected_value_usd; })
+      .slice(0, 5);
+    var wrap = el('section', { class: 'ev-strip', 'aria-label': 'Top expected value' });
+    wrap.appendChild(el('h3', { class: 'strip-title', text: 'Top expected value — launch odds × implied value (click a bar for its detail)' }));
+    var max = top.length ? top[0].expected_value_usd : 1;
+    top.forEach(function (r) {
+      wrap.appendChild(hbarRow(
+        r.name,
+        fmtUsd(r.expected_value_usd) + ' EV · odds ' + fmtOdds(r.launch_odds) + ' · ' + fmtUsd(r.implied_value_usd) + ' implied',
+        (r.expected_value_usd / max) * 100,
+        'fill-ev',
+        function () { state.selected = r.slug; render(); }));
+    });
+    return wrap;
+  }
+
+  // The value build-up for one protocol: comp estimate, fitted estimate and the blend
+  // point on a log scale, with the ±1σ range as a whisker under them.
+  function valueChart(row) {
+    var comp = row.tvl_usd * row.comp_multiple * row.growth_multiplier * row.maturity_multiplier;
+    var fitted = row.tvl_usd * row.fitted_multiple;
+    var live = row.lane === 'live';
+    var lo = Math.min(row.implied_low_usd, comp, fitted);
+    var hi = Math.max(row.implied_high_usd, comp, fitted);
+    var dmin = Math.floor(Math.log10(Math.max(lo, 1))) - 0.2;
+    var dmax = Math.ceil(Math.log10(Math.max(hi, 10))) + 0.2;
+    function pct(v) { return ((Math.log10(Math.max(v, 1)) - dmin) / (dmax - dmin)) * 100; }
+    var wrap = el('div', { class: 'vchart', role: 'img', 'aria-label': 'Value build-up for ' + row.name });
+    wrap.appendChild(hbarRow('Comp estimate', fmtUsd(comp), pct(comp), 'fill-comp'));
+    wrap.appendChild(hbarRow('Fitted estimate', fmtUsd(fitted), pct(fitted), 'fill-fit'));
+    wrap.appendChild(hbarRow(live ? 'Market value' : 'Blend (point estimate)', fmtUsd(row.implied_value_usd), pct(row.implied_value_usd), 'fill-blend'));
+    if (!live) {
+      var track = el('div', { class: 'range-track' },
+        el('span', { class: 'range-seg', style: 'left:' + pct(row.implied_low_usd) + '%;width:' + Math.max(1, pct(row.implied_high_usd) - pct(row.implied_low_usd)) + '%' }),
+        el('span', { class: 'range-point', style: 'left:' + pct(row.implied_value_usd) + '%' }));
+      wrap.appendChild(el('div', { class: 'hbar' },
+        el('span', { class: 'hbar-label', text: 'Range (±1σ)' }),
+        track,
+        el('span', { class: 'hbar-value', text: fmtUsd(row.implied_low_usd) + ' – ' + fmtUsd(row.implied_high_usd) })));
+    }
+    var ticks = el('div', { class: 'vchart-ticks' });
+    for (var d = Math.ceil(dmin); d <= dmax; d++) {
+      ticks.appendChild(el('span', { class: 'vchart-tick', style: 'left:' + pct(Math.pow(10, d)) + '%', text: fmtUsd(Math.pow(10, d)) }));
+    }
+    wrap.appendChild(ticks);
+    wrap.appendChild(el('div', { class: 'vchart-note', text: 'Log scale. The point estimate is the geometric mean of the two models above it; the range is ±1 holdout σ of the blend (×/÷' + DATA.fit.range_factor + ').' }));
+    return wrap;
+  }
+
+  // Launch odds against the population base rate.
+  function oddsGauge(row) {
+    var base = DATA.fit.odds.base_rate;
+    var wrap = el('div', { class: 'gauge' });
+    wrap.appendChild(el('div', { class: 'gauge-track' },
+      el('span', { class: 'gauge-fill', style: 'width:' + (row.launch_odds * 100) + '%' }),
+      el('span', { class: 'gauge-base', style: 'left:' + (base * 100) + '%' })));
+    wrap.appendChild(el('div', { class: 'gauge-note', text:
+      'Launch odds ' + fmtOdds(row.launch_odds) + ' · population base rate ' + fmtOdds(base) +
+      ' (tick) · expected value ' + fmtUsd(row.expected_value_usd) + ' = odds × implied value' }));
+    return wrap;
+  }
+
+  // Where this protocol sits among its category's pre-token peers, and the global comp.
+  function peerContext(row) {
+    var peers = DATA.rows.filter(function (r) { return r.lane === 'pre-token' && r.category === row.category; });
+    var vals = peers.map(function (r) { return r.implied_value_usd; }).sort(function (a, b) { return a - b; });
+    var med = vals.length ? vals[Math.floor(vals.length / 2)] : 0;
+    var below = peers.filter(function (r) { return r.implied_value_usd <= row.implied_value_usd; }).length;
+    var pctile = peers.length ? Math.round((below / peers.length) * 100) : 0;
+    var ratios = DATA.rows
+      .filter(function (r) { return r.mcap_usd && r.mcap_usd > 0 && r.tvl_usd > 0; })
+      .map(function (r) { return Math.min(5, Math.max(0.01, r.mcap_usd / r.tvl_usd)); })
+      .sort(function (a, b) { return a - b; });
+    var globalComp = ratios.length ? ratios[Math.floor(ratios.length / 2)] : 0;
+    return el('p', { class: 'peer-note', text:
+      'Category ' + (row.category || 'uncategorised') + ': ' + peers.length + ' pre-token protocols, median implied value ' +
+      fmtUsd(med) + '; this one sits at the ' + pctile + 'th percentile. Its comp multiple is ' + fmtX(row.comp_multiple) +
+      ' from ' + row.comp_peers + ' trading peer' + (row.comp_peers === 1 ? '' : 's') +
+      '; the global median comp across all trading peers is ' + fmtX(globalComp) + '.' });
+  }
+
+  // One farm step as a card: the action, then its cost and time as chips.
+  function stepCard(s, i) {
+    var ci = s.lastIndexOf(' Cost: ');
+    var ti = s.lastIndexOf(' Time: ');
+    var card = el('li', { class: 'step-card' });
+    card.appendChild(el('span', { class: 'step-n', text: String(i + 1) }));
+    if (ci > 0 && ti > ci) {
+      var action = s.slice(0, ci);
+      var cost = s.slice(ci + 7, ti).replace(/\.$/, '');
+      var time = s.slice(ti + 7).replace(/\.$/, '');
+      card.appendChild(el('div', { class: 'step-body' },
+        el('div', { class: 'step-text', text: action }),
+        el('div', { class: 'step-chips' },
+          el('span', { class: 'chip chip-cost', text: 'Cost: ' + cost }),
+          el('span', { class: 'chip chip-time', text: 'Time: ' + time }))));
+    } else {
+      card.appendChild(el('div', { class: 'step-body' }, el('div', { class: 'step-text', text: s })));
+    }
+    return card;
+  }
+
+  // Holdout median error of the three value models, as bars.
+  function apeBars() {
+    var fit = DATA.fit;
+    var rows = [
+      ['Comp (leave-one-out)', fit.comp_median_ape_pct, 'fill-comp'],
+      ['Fitted (5-fold CV)', fit.cv_median_ape_pct, 'fill-fit'],
+      ['Blend (shipped point estimate)', fit.blend_median_ape_pct, 'fill-blend'],
+    ];
+    var max = Math.max(fit.comp_median_ape_pct, fit.cv_median_ape_pct, fit.blend_median_ape_pct);
+    var wrap = el('div', { class: 'ape-bars' });
+    rows.forEach(function (r) { wrap.appendChild(hbarRow(r[0], r[1] + '% median APE', (r[1] / max) * 100, r[2])); });
+    return wrap;
+  }
+
+  // Odds calibration as paired bars: predicted vs actual launch rate per bin.
+  function calBars() {
+    var wrap = el('div', { class: 'cal-bars' });
+    DATA.fit.odds.calibration.forEach(function (r) {
+      var bin = el('div', { class: 'cal-bin' });
+      bin.appendChild(el('span', { class: 'cal-label', text: r.bin + ' (n=' + r.n + ')' }));
+      var pair = el('span', { class: 'cal-pair' },
+        el('span', { class: 'cal-track' }, el('span', { class: 'cal-fill cal-pred', style: 'width:' + (r.predicted * 100) + '%' })),
+        el('span', { class: 'cal-track' }, el('span', { class: 'cal-fill cal-act', style: 'width:' + (r.actual * 100) + '%' })));
+      bin.appendChild(pair);
+      bin.appendChild(el('span', { class: 'cal-value', text: fmtOdds(r.predicted) + ' pred · ' + fmtOdds(r.actual) + ' actual' }));
+      wrap.appendChild(bin);
+    });
+    wrap.appendChild(el('div', { class: 'cal-legend', text: 'Upper bar: predicted launch rate. Lower bar: actual launch rate, held-out folds.' }));
+    return wrap;
   }
 
   function scatterSvg() {
@@ -281,6 +429,8 @@
       'blend\u2019s own holdout sigma (x/\u00f7' + fit.range_factor + '); the comp\u2019s leave-one-out sigma is ' +
       'x/\u00f7' + fit.comp_range_factor + ' and the fitted model\u2019s is x/\u00f7' + (Math.round(Math.pow(10, fit.cv_sigma_log10) * 100) / 100) +
       '. Market caps are hard to predict from TVL alone — the honest error is large, and the ranges say so.' }));
+    wrap.appendChild(el('h3', { text: 'Holdout error — median absolute percentage error, out-of-sample (shorter is better)' }));
+    wrap.appendChild(apeBars());
     var coefRows = [
       ['Intercept', c.intercept],
       ['log10(TVL)', c.log_tvl],
@@ -387,6 +537,8 @@
         el('td', { text: r.terms }), el('td', { text: String(r.cv_auc) }), el('td', { text: String(r.cv_brier) })));
     });
     oddsAblTable.appendChild(oab);
+    wrap.appendChild(el('h3', { text: 'Odds calibration — predicted vs actual launch rate, held-out' }));
+    wrap.appendChild(calBars());
     wrap.appendChild(el('div', { class: 'panel-grid' },
       el('div', null, el('h3', { text: 'Odds coefficients (logit)' }), oddsCoefTable),
       el('div', null, el('h3', { text: 'Odds calibration (held-out)' }), calTable),
@@ -534,7 +686,7 @@
         el('td', { class: r.change_7d !== null && r.change_7d < 0 ? 'neg' : 'pos', text: fmtPct(r.change_7d) }),
         el('td', { text: fmtAge(r.age_days) }),
         el('td', { text: r.category || '—' }),
-        el('td', { class: 'chains', text: r.chains.slice(0, 3).join(', ') + (r.chains.length > 3 ? ' +' + (r.chains.length - 3) : '') }));
+        el('td', { class: 'chains', text: r.chains.length ? r.chains[0] + (r.chains.length > 1 ? ' +' + (r.chains.length - 1) + ' more' : '') : '—' }));
       tr.addEventListener('keydown', function (e) {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); state.selected = state.selected === r.slug ? null : r.slug; render(); }
       });
@@ -557,6 +709,19 @@
       row.slug + ' · ' + (row.category || 'uncategorised') + ' · ' + row.chains.join(', ') +
       ' · listed ' + (row.listed_at || 'unknown') + ' · age ' + fmtAge(row.age_days) +
       (row.on_watchlist ? ' · ★ watchlist' : '') }));
+    var facts = el('div', { class: 'facts' });
+    [
+      ['TVL', fmtFull(row.tvl_usd)],
+      ['7-day change', fmtPct(row.change_7d)],
+      ['Age', fmtAge(row.age_days)],
+      ['Chains', String(row.chains.length)],
+      ['Lane', row.lane],
+      ['Implied value', fmtFull(row.implied_value_usd)],
+    ].forEach(function (f) {
+      facts.appendChild(el('span', { class: 'fact' },
+        el('span', { class: 'fact-k', text: f[0] }), el('span', { class: 'fact-v', text: f[1] })));
+    });
+    wrap.appendChild(facts);
     var kv = [
       ['Lane', row.lane],
       ['Token status', row.token_status + (row.mcap_usd && row.mcap_usd > 0 ? ' · mcap ' + fmtFull(row.mcap_usd) : '')],
@@ -579,11 +744,22 @@
       dl.appendChild(el('dt', { text: pair[0] }));
       dl.appendChild(el('dd', { text: pair[1] }));
     });
-    wrap.appendChild(dl);
-    wrap.appendChild(el('h3', { text: 'Farm plan' }));
+    var left = el('div', { class: 'drawer-col' });
+    left.appendChild(el('h3', { text: 'Value build-up' }));
+    left.appendChild(valueChart(row));
+    if (row.lane !== 'live') left.appendChild(peerContext(row));
+    if (row.lane === 'pre-token' && row.launch_odds !== null) {
+      left.appendChild(el('h3', { text: 'Launch odds' }));
+      left.appendChild(oddsGauge(row));
+    }
+    left.appendChild(el('h3', { text: 'Model detail' }));
+    left.appendChild(dl);
+    var right = el('div', { class: 'drawer-col' });
+    right.appendChild(el('h3', { text: 'Farm plan — every step with cost and time' }));
     var ol = el('ol', { class: 'steps' });
-    row.farm_steps.forEach(function (s) { ol.appendChild(el('li', { text: s })); });
-    wrap.appendChild(ol);
+    row.farm_steps.forEach(function (s, i) { ol.appendChild(stepCard(s, i)); });
+    right.appendChild(ol);
+    wrap.appendChild(el('div', { class: 'drawer-grid' }, left, right));
     wrap.appendChild(el('p', { class: 'fine', text:
       'Implied value is a model estimate from the snapshot\u2019s own figures, not a promise: the blend\u2019s ' +
       'out-of-sample median error is ' + DATA.fit.blend_median_ape_pct + '% (comp alone ' +

@@ -92,7 +92,7 @@ export interface FitReport {
 }
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'hybrid-5';
+export const MODEL_VERSION = 'hybrid-6';
 
 /** A farm step: the action, what it costs, and how long it takes. */
 export interface FarmStep {
@@ -769,9 +769,21 @@ export function stepText(step: FarmStep): string {
   return s;
 }
 
-/** The first chain a protocol names, or a neutral phrase. */
+/** A rough fee tier for a chain, cheapest first: the chain a farm plan should use. */
+function gasTier(chain: string): number {
+  const c = chain.toLowerCase();
+  if (c.includes('solana')) return 0;
+  if (c.includes('ethereum') && !c.includes('arbitrum') && !c.includes('optimism') && !c.includes('base')) return 3;
+  if (c.includes('bitcoin')) return 2;
+  return 1;
+}
+
+/** The cheapest chain a protocol names, or a neutral phrase. */
 function chainOf(p: SnapshotProtocol): string {
-  return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
+  if (p.chains.length === 0) return 'its main chain';
+  let best = p.chains[0]!;
+  for (const c of p.chains) if (gasTier(c) < gasTier(best)) best = c;
+  return best;
 }
 
 /** A typical gas cost for one transaction on a chain, as a labelled estimate. */
@@ -784,11 +796,11 @@ function gasFor(chain: string): string {
 }
 
 /** How much capital one farm position needs, sized as a share of the protocol's own TVL. */
-function capitalFor(p: SnapshotProtocol): { capital: number; sharePct: string } {
+function capitalFor(p: SnapshotProtocol): { capital: number; shareText: string } {
   const raw = p.tvl_usd * 0.00005;
   const capital = Math.min(1000, Math.max(25, Math.round(raw / 25) * 25));
   const share = p.tvl_usd > 0 ? (capital / p.tvl_usd) * 100 : 0;
-  return { capital, sharePct: share >= 0.001 ? share.toFixed(3) : 'under 0.001' };
+  return { capital, shareText: share >= 0.001 ? `${share.toFixed(3)}%` : 'under 0.001%' };
 }
 
 /** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
@@ -902,8 +914,9 @@ function fmtMoney(n: number): string {
   return `$${n.toFixed(2)}`;
 }
 
-/** A protocol's farm plan, by lane: six steps (seven for pre-token launches, with the
- *  payoff arithmetic), each an action with a cost and a time. */
+/** A protocol's farm plan, by lane: six steps (pre-token launches add the payoff
+ *  arithmetic and, when the seven-day move is sharp, a sizing step), each an action
+ *  with a cost and a time. The plan farms on the cheapest chain the protocol names. */
 export function farmSteps(
   p: SnapshotProtocol,
   age: number | null,
@@ -911,14 +924,14 @@ export function farmSteps(
   payoff?: { implied: number; odds: number | null },
 ): FarmStep[] {
   const chain = chainOf(p);
-  const { capital, sharePct } = capitalFor(p);
+  const { capital, shareText } = capitalFor(p);
   const hold = holdDaysFor(age);
   const gas = gasFor(chain);
   if (lane === 'live') {
     const sym = p.symbol ?? 'its token';
     return [
       {
-        text: `${p.name}'s token ${sym} already trades, so there is no launch to farm; the plan is to hold exposure only if you want it, sized at $${capital} (about ${sharePct}% of its TVL).`,
+        text: `${p.name}'s token ${sym} already trades, so there is no launch to farm; the plan is to hold exposure only if you want it, sized at $${capital} (${shareText} of its TVL).`,
         cost: `$${capital} of capital and ${gas}`,
         time: '15 minutes to set up',
       },
@@ -957,7 +970,7 @@ export function farmSteps(
         time: '10 minutes of reading',
       },
       {
-        text: `If you still want the yield, deposit $${capital} (about ${sharePct}% of its TVL) through ${p.name} on ${chain} and keep the receipt token in the wallet.`,
+        text: `If you still want the yield, deposit $${capital} (${shareText} of its TVL) through ${p.name} on ${chain} and keep the receipt token in the wallet.`,
         cost: `$${capital} of capital and ${gas}`,
         time: '15 minutes to set up',
       },
@@ -987,21 +1000,42 @@ export function farmSteps(
   const payoffStep: FarmStep[] = [];
   if (payoff && payoff.implied > 0 && p.tvl_usd > 0) {
     // What the position could pay, under one stated assumption: a launch that gives
-    // farmers 5% of the token supply, split pro-rata by balance. Odds-adjusted with the
-    // launch-odds model. All arithmetic from the snapshot's own figures.
-    const atLaunch = 0.05 * payoff.implied * (capital / p.tvl_usd);
+    // farmers 5% of the token supply. Stated as the pool, the rate per 0.01% of TVL,
+    // and this position's pro-rata share, odds-adjusted with the launch-odds model.
+    // All arithmetic from the snapshot's own figures.
+    const pool = 0.05 * payoff.implied;
+    const perShare = pool * 0.0001;
+    const atLaunch = pool * (capital / p.tvl_usd);
     const oddsClause =
       payoff.odds !== null
-        ? `; at ${(payoff.odds * 100).toFixed(1)}% launch odds that is about ${fmtMoney(payoff.odds * atLaunch)} in expectation`
+        ? `; weighted by ${(payoff.odds * 100).toFixed(1)}% launch odds, about ${fmtMoney(payoff.odds * atLaunch)} in expectation`
         : '';
     payoffStep.push({
       text:
-        `Know what it could pay before you start: at the implied value of ${fmtMoney(payoff.implied)}, a launch that gave farmers 5% of the token supply split by balance would pay this $${capital} position (about ${sharePct}% of TVL) roughly ${fmtMoney(atLaunch)}${oddsClause}. ` +
-        `Points programs usually pay small wallets more than pro-rata, but this snapshot cannot measure that, so farm only a position you would hold anyway.`,
+        `Know what it could pay before you start: a launch that gave farmers 5% of the token supply would be a ${fmtMoney(pool)} pool at the implied value of ${fmtMoney(payoff.implied)}. ` +
+        `Each 0.01% of TVL held through the snapshot takes about ${fmtMoney(perShare)} of that pool pro-rata, so this $${capital} position (${shareText} of TVL) would take roughly ${fmtMoney(atLaunch)}${oddsClause}. ` +
+        `Points programs usually pay for qualifying activity and duration, not balance share alone, and this snapshot cannot measure that, so farm only a position you would hold anyway.`,
       cost: 'nothing to compute',
       time: '5 minutes',
     });
   }
+  // A step read off the protocol's own seven-day move: shrink or momentum changes the advice.
+  const growthStep: FarmStep[] = [];
+  if (p.change_7d !== null && p.change_7d <= -5) {
+    growthStep.push({
+      text: `${p.name}'s TVL fell ${Math.abs(p.change_7d).toFixed(1)}% in the last seven days. Start at half size and add the rest only if TVL stabilises for a week; farming into a shrinking protocol risks holding a position in something that is winding down.`,
+      cost: 'nothing to wait a week',
+      time: '5 minutes to recheck',
+    });
+  } else if (p.change_7d !== null && p.change_7d >= 10) {
+    growthStep.push({
+      text: `${p.name}'s TVL is up ${p.change_7d.toFixed(1)}% in the last seven days, so the crowd is arriving now. Open the position this week rather than later: early wallets usually qualify for more of a points program than late ones.`,
+      cost: 'nothing extra to start now',
+      time: 'do it this week',
+    });
+  }
+  const chainNote =
+    p.chains.length > 1 ? ` ${p.name} runs on ${p.chains.length} chains; ${chain} is the cheapest of them to use.` : '';
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
@@ -1009,7 +1043,7 @@ export function farmSteps(
       time: '5 minutes',
     },
     {
-      text: `${open} That is about ${sharePct}% of ${p.name}'s TVL, a position size most points programs can see.`,
+      text: `${open} That is ${shareText} of ${p.name}'s TVL, a position size most points programs can see.${chainNote}`,
       cost: `$${capital} of capital and ${gas}`,
       time: '15 minutes to set up',
     },
@@ -1019,6 +1053,7 @@ export function farmSteps(
       cost: `${gas} a week`,
       time: '10 minutes a week',
     },
+    ...growthStep,
     {
       text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot; withdrawing early is the most common way to miss a distribution.`,
       cost: `the $${capital} stays in the position`,
