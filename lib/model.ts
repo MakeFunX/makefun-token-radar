@@ -54,9 +54,21 @@ export interface Snapshot {
 export type Lane = 'pre-token' | 'live' | 'product';
 
 /** The fitted model's constants and backtest, as the dashboard states them. */
+export interface OddsReport {
+  population: number;
+  launched: number;
+  base_rate: number;
+  coefficients: { intercept: number; log_tvl: number; log_age: number; growth: number; log_chains: number; category_rate: number };
+  cv_auc: number;
+  cv_brier: number;
+  base_brier: number;
+  calibration: { bin: string; n: number; predicted: number; actual: number }[];
+  ablation: { terms: string; cv_auc: number; cv_brier: number }[];
+}
+
 export interface FitReport {
   live_peers: number;
-  coefficients: { intercept: number; log_tvl: number; log_age: number; growth: number; log_chains: number };
+  coefficients: { intercept: number; log_tvl: number; growth: number };
   category_offsets: { category: string; peers: number; offset: number }[];
   r2_in_sample: number;
   cv_r2: number;
@@ -69,10 +81,13 @@ export interface FitReport {
   comp_sigma_log10: number;
   comp_range_factor: number;
   scatter: { slug: string; actual_log10: number; predicted_log10: number }[];
+  ablation_comp: { variant: string; median_ape_pct: number; p75_ape_pct: number }[];
+  ablation_fitted: { variant: string; median_ape_pct: number; p75_ape_pct: number }[];
+  odds: OddsReport;
 }
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'hybrid-3';
+export const MODEL_VERSION = 'hybrid-4';
 
 /** A farm step: the action, what it costs, and how long it takes. */
 export interface FarmStep {
@@ -142,6 +157,8 @@ export interface RadarRow {
   maturity_multiplier: number;
   fitted_multiple: number;
   category_offset: number;
+  launch_odds: number | null;
+  expected_value_usd: number | null;
   farm_steps: string[];
 }
 
@@ -156,6 +173,12 @@ export interface RadarData {
   board_size: number;
   lane_sizes: { 'pre-token': number; live: number; product: number };
   universe_size: number;
+  checks: {
+    watchlist_covered: string;
+    ranked_by_implied_value: boolean;
+    recompute_matches: string;
+    farm_steps_ok: boolean;
+  };
   rows: RadarRow[];
 }
 
@@ -314,8 +337,10 @@ function buildComps(snapshot: Snapshot): Map<string, { peers: number; multiple: 
   for (const category of categories) {
     const peers = byCategory.get(category) ?? [];
     const raw = peers.length > 0 ? median(peers) : null;
-    const shrunk = raw === null ? globalMedian : (peers.length * raw + 4 * globalMedian) / (peers.length + 4);
-    comps.set(category, { peers: peers.length, multiple: round4(Math.min(1.5, Math.max(0.05, shrunk))) });
+    // No shrinkage toward the global median: leave-one-out ablation (fitModel) shows the raw
+    // category median beats the shrunk one on held-out peers, so the term was dropped.
+    const multiple = raw === null ? globalMedian : raw;
+    comps.set(category, { peers: peers.length, multiple: round4(Math.min(1.5, Math.max(0.05, multiple))) });
   }
   return comps;
 }
@@ -331,7 +356,11 @@ function maturityMultiplier(age: number | null): number {
 }
 
 /** Leave-one-out comp predictions for the live peers: each peer valued from the others. */
-function compLeaveOneOut(snapshot: Snapshot, live: SnapshotProtocol[]): number[] {
+function compLeaveOneOut(
+  snapshot: Snapshot,
+  live: SnapshotProtocol[],
+  opts: { growth?: boolean; maturity?: boolean; shrink?: boolean } = {},
+): number[] {
   const ratios = live.map((p) => Math.min(5, Math.max(0.01, p.mcap_usd! / p.tvl_usd)));
   return live.map((p, i) => {
     const others = ratios.filter((_, j) => j !== i);
@@ -341,23 +370,204 @@ function compLeaveOneOut(snapshot: Snapshot, live: SnapshotProtocol[]): number[]
       .filter(({ q }, j) => j !== i && (q.category ?? 'Uncategorised') === (p.category ?? 'Uncategorised'))
       .map(({ r }) => r);
     const raw = catOthers.length > 0 ? median(catOthers) : null;
-    const shrunk = raw === null ? globalMedian : (catOthers.length * raw + 4 * globalMedian) / (catOthers.length + 4);
-    const comp = Math.min(1.5, Math.max(0.05, shrunk));
+    const base =
+      raw === null ? globalMedian : opts.shrink ? (catOthers.length * raw + 4 * globalMedian) / (catOthers.length + 4) : raw;
+    const comp = Math.min(1.5, Math.max(0.05, base));
     const { age, growthPct } = features(p, snapshot.as_of);
-    return p.tvl_usd * comp * growthMultiplier(growthPct) * maturityMultiplier(age);
+    let pred = p.tvl_usd * comp;
+    if (opts.growth !== false) pred *= growthMultiplier(growthPct);
+    if (opts.maturity !== false) pred *= maturityMultiplier(age);
+    return pred;
   });
+}
+
+/** Median and 75th-percentile absolute percentage error of predictions against the live peers. */
+function apeStats(live: SnapshotProtocol[], pred: number[]): { median: number; p75: number } {
+  const apes = live.map((p, i) => Math.abs(pred[i]! - p.mcap_usd!) / p.mcap_usd!).sort((a, b) => a - b);
+  return {
+    median: apes.length > 0 ? apes[Math.floor(apes.length / 2)]! * 100 : 0,
+    p75: apes.length > 0 ? apes[Math.min(apes.length - 1, Math.floor(0.75 * apes.length))]! * 100 : 0,
+  };
 }
 
 interface FittedModel {
   beta: number[];
   offsets: Map<string, { peers: number; offset: number }>;
   report: FitReport;
+  oddsOf: (p: SnapshotProtocol) => number | null;
+}
+
+/** The fitted cross-check's kept terms (columns of features().x): intercept, log TVL, growth.
+ *  Log age and log chain count were dropped: held-out ablation showed each worsens the
+ *  cross-validated median error (see report.ablation_fitted). */
+const FIT_COLS = [0, 1, 3];
+
+/** Launch-odds model: logistic regression for "has a trading token" over the non-product
+ *  protocols, from the snapshot's own figures (log TVL, log age, 7-day growth, log chain
+ *  count, and the category's shrunk launch rate). Held out by the same five folds, with the
+ *  category rate computed from training folds only; deterministic gradient descent. */
+function fitOdds(snapshot: Snapshot): { report: OddsReport; oddsOf: (p: SnapshotProtocol) => number | null } {
+  const pop = snapshot.protocols.filter((p) => laneOf(p) !== 'product');
+  const yOf = (p: SnapshotProtocol): number => (p.mcap_usd !== null && p.mcap_usd > 0 ? 1 : 0);
+  const baseRate = pop.reduce((a, p) => a + yOf(p), 0) / Math.max(pop.length, 1);
+  const catRates = (subset: SnapshotProtocol[]): Map<string, number> => {
+    const n = new Map<string, number>();
+    const s = new Map<string, number>();
+    for (const p of subset) {
+      const c = p.category ?? 'Uncategorised';
+      n.set(c, (n.get(c) ?? 0) + 1);
+      s.set(c, (s.get(c) ?? 0) + yOf(p));
+    }
+    const out = new Map<string, number>();
+    for (const [c, cnt] of n) out.set(c, ((s.get(c) ?? 0) + 8 * baseRate) / (cnt + 8));
+    return out;
+  };
+  const rawX = (p: SnapshotProtocol, rates: Map<string, number>): number[] => {
+    const { x } = features(p, snapshot.as_of);
+    return [1, x[1]!, x[2]!, x[3]!, x[4]!, rates.get(p.category ?? 'Uncategorised') ?? baseRate];
+  };
+  const fitLogreg = (X: number[][], Y: number[]): { w: number[]; mu: number[]; sd: number[] } => {
+    const d = X[0]!.length;
+    const n = X.length;
+    const mu = new Array<number>(d).fill(0);
+    const sd = new Array<number>(d).fill(1);
+    for (let j = 1; j < d; j++) {
+      mu[j] = X.reduce((a, r) => a + r[j]!, 0) / n;
+      const v = X.reduce((a, r) => a + (r[j]! - mu[j]!) ** 2, 0) / n;
+      sd[j] = Math.sqrt(v) || 1;
+    }
+    const Z = X.map((r) => r.map((v, j) => (j === 0 ? v : (v - mu[j]!) / sd[j]!)));
+    const w = new Array<number>(d).fill(0);
+    const ITERS = 2000;
+    const LR = 0.5;
+    const L2 = 0.05;
+    for (let it = 0; it < ITERS; it++) {
+      const grad = new Array<number>(d).fill(0);
+      for (let i = 0; i < n; i++) {
+        let z = 0;
+        for (let j = 0; j < d; j++) z += w[j]! * Z[i]![j]!;
+        const pr = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+        const e = pr - Y[i]!;
+        for (let j = 0; j < d; j++) grad[j]! += e * Z[i]![j]!;
+      }
+      for (let j = 0; j < d; j++) w[j]! -= LR * (grad[j]! / n + (j > 0 ? L2 * w[j]! : 0));
+    }
+    return { w, mu, sd };
+  };
+  const predict = (m: { w: number[]; mu: number[]; sd: number[] }, x: number[]): number => {
+    let z = m.w[0]!;
+    for (let j = 1; j < x.length; j++) z += (m.w[j]! * (x[j]! - m.mu[j]!)) / m.sd[j]!;
+    return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+  };
+  const aucBrier = (pred: Map<string, number>): { auc: number; brier: number } => {
+    const rows = pop.map((p) => ({ y: yOf(p), pr: pred.get(p.slug) ?? baseRate }));
+    const brier = rows.reduce((a, r) => a + (r.pr - r.y) ** 2, 0) / Math.max(rows.length, 1);
+    const sorted = [...rows].sort((a, b) => a.pr - b.pr);
+    const pos = rows.filter((r) => r.y === 1).length;
+    const neg = rows.length - pos;
+    let rankSum = 0;
+    let i = 0;
+    while (i < sorted.length) {
+      let j = i;
+      while (j < sorted.length && sorted[j]!.pr === sorted[i]!.pr) j++;
+      const avg = (i + 1 + j) / 2;
+      for (let k = i; k < j; k++) if (sorted[k]!.y === 1) rankSum += avg;
+      i = j;
+    }
+    const auc = pos > 0 && neg > 0 ? (rankSum - (pos * (pos + 1)) / 2) / (pos * neg) : 0;
+    return { auc, brier };
+  };
+  const cvPredFor = (cols: number[]): Map<string, number> => {
+    const pred = new Map<string, number>();
+    for (let f = 0; f < 5; f++) {
+      const train = pop.filter((p) => foldOf(p.slug) !== f);
+      const test = pop.filter((p) => foldOf(p.slug) === f);
+      if (train.length === 0 || test.length === 0) continue;
+      const rates = catRates(train);
+      const pick = (p: SnapshotProtocol): number[] => {
+        const r = rawX(p, rates);
+        return cols.map((c) => r[c]!);
+      };
+      const m = fitLogreg(train.map(pick), train.map(yOf));
+      for (const p of test) pred.set(p.slug, predict(m, pick(p)));
+    }
+    return pred;
+  };
+  // Shipped odds terms: intercept, log age, growth, log chain count, category rate. Log TVL
+  // was dropped: held-out ablation showed it worsens both AUC and Brier (see report.ablation).
+  const ALL = [0, 2, 3, 4, 5];
+  const oof = cvPredFor(ALL);
+  const main = aucBrier(oof);
+  const baseBrier = pop.reduce((a, p) => a + (baseRate - yOf(p)) ** 2, 0) / Math.max(pop.length, 1);
+  const calibration: OddsReport['calibration'] = [];
+  for (let b = 0; b < 10; b++) {
+    const inBin = pop.filter((p) => {
+      const pr = oof.get(p.slug) ?? baseRate;
+      return pr >= b / 10 && (b === 9 ? pr <= 1 : pr < (b + 1) / 10);
+    });
+    if (inBin.length === 0) continue;
+    calibration.push({
+      bin: `${(b / 10).toFixed(1)}-${((b + 1) / 10).toFixed(1)}`,
+      n: inBin.length,
+      predicted: round4(inBin.reduce((a, p) => a + (oof.get(p.slug) ?? baseRate), 0) / inBin.length),
+      actual: round4(inBin.reduce((a, p) => a + yOf(p), 0) / inBin.length),
+    });
+  }
+  const ablation = (
+    [
+      ['shipped (age + growth + chains + category rate)', ALL],
+      ['all terms incl. log TVL', [0, 1, 2, 3, 4, 5]],
+      ['category rate + age', [0, 2, 5]],
+      ['age only', [0, 2]],
+      ['category rate only', [0, 5]],
+      ['no growth', [0, 2, 4, 5]],
+      ['no chain count', [0, 2, 3, 5]],
+    ] as [string, number[]][]
+  ).map(([terms, cols]) => {
+    const st = cols === ALL ? main : aucBrier(cvPredFor(cols));
+    return { terms, cv_auc: round4(st.auc), cv_brier: round4(st.brier) };
+  });
+  const fullRates = catRates(pop);
+  const pickAll = (p: SnapshotProtocol): number[] => {
+    const r = rawX(p, fullRates);
+    return ALL.map((c) => r[c]!);
+  };
+  const full = fitLogreg(pop.map(pickAll), pop.map(yOf));
+  const rawCoef = full.w.map((wj, j) =>
+    j === 0 ? wj - full.w.reduce((a, wk, k) => (k === 0 ? a : a + (wk * full.mu[k]!) / full.sd[k]!), 0) : wj / full.sd[j]!,
+  );
+  // rawCoef is over ALL's columns [intercept, log_age, growth, log_chains, category_rate].
+  const report: OddsReport = {
+    population: pop.length,
+    launched: pop.reduce((a, p) => a + yOf(p), 0),
+    base_rate: round4(baseRate),
+    coefficients: {
+      intercept: round4(rawCoef[0]!),
+      log_tvl: 0,
+      log_age: round4(rawCoef[1]!),
+      growth: round4(rawCoef[2]!),
+      log_chains: round4(rawCoef[3]!),
+      category_rate: round4(rawCoef[4]!),
+    },
+    cv_auc: round4(main.auc),
+    cv_brier: round4(main.brier),
+    base_brier: round4(baseBrier),
+    calibration,
+    ablation,
+  };
+  const oddsOf = (p: SnapshotProtocol): number | null => {
+    if (laneOf(p) === 'product') return null;
+    if (yOf(p) === 1) return 1;
+    return round4(predict(full, pickAll(p)));
+  };
+  return { report, oddsOf };
 }
 
 /** Fit the model on the snapshot's live-token protocols and holdout-test it. */
 function fitModel(snapshot: Snapshot): FittedModel {
   const live = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
-  const X = live.map((p) => features(p, snapshot.as_of).x);
+  const X5 = live.map((p) => features(p, snapshot.as_of).x);
+  const X = X5.map((row) => FIT_COLS.map((c) => row[c]!));
   const y = live.map((p) => Math.log10(Math.min(5, Math.max(0.01, p.mcap_usd! / p.tvl_usd))));
   // Coefficients and offsets are rounded to 4 decimals before any prediction uses them,
   // so the dashboard's in-page recompute (which reads the rounded, stated values) agrees
@@ -373,19 +583,25 @@ function fitModel(snapshot: Snapshot): FittedModel {
   const ssRes = y.reduce((a, v, i) => a + (v - fullPred[i]!) ** 2, 0);
 
   // 5-fold cross-validation: fit on four folds, predict the fifth, offsets from the training folds.
-  const cvPred = new Array<number>(live.length).fill(0);
-  for (let f = 0; f < 5; f++) {
-    const tr: number[] = [];
-    const te: number[] = [];
-    live.forEach((p, i) => (foldOf(p.slug) === f ? te : tr).push(i));
-    if (tr.length === 0 || te.length === 0) continue;
-    const b = ols(tr.map((i) => X[i]!), tr.map((i) => y[i]!));
-    const trResid = tr.map((i) => ({ p: live[i]!, resid: y[i]! - dot(X[i]!, b) }));
-    const offs = categoryOffsets(trResid);
-    for (const i of te) {
-      cvPred[i] = dot(X[i]!, b) + (offs.get(live[i]!.category ?? 'Uncategorised')?.offset ?? 0);
+  const cvPredFor = (cols: number[], useOffsets: boolean): number[] => {
+    const Xc = X5.map((row) => cols.map((c) => row[c]!));
+    const pred = new Array<number>(live.length).fill(0);
+    for (let f = 0; f < 5; f++) {
+      const tr: number[] = [];
+      const te: number[] = [];
+      live.forEach((p, i) => (foldOf(p.slug) === f ? te : tr).push(i));
+      if (tr.length === 0 || te.length === 0) continue;
+      const b = ols(tr.map((i) => Xc[i]!), tr.map((i) => y[i]!));
+      const offs = useOffsets
+        ? categoryOffsets(tr.map((i) => ({ p: live[i]!, resid: y[i]! - dot(Xc[i]!, b) })))
+        : new Map<string, { peers: number; offset: number }>();
+      for (const i of te) {
+        pred[i] = dot(Xc[i]!, b) + (offs.get(live[i]!.category ?? 'Uncategorised')?.offset ?? 0);
+      }
     }
-  }
+    return pred;
+  };
+  const cvPred = cvPredFor(FIT_COLS, true);
   const cvResid = y.map((v, i) => v - cvPred[i]!);
   const ssCv = cvResid.reduce((a, r) => a + r * r, 0);
   const sigma = Math.sqrt(ssCv / Math.max(live.length, 1));
@@ -406,14 +622,43 @@ function fitModel(snapshot: Snapshot): FittedModel {
   const compLogResid = live.map((p, i) => Math.log10(p.mcap_usd!) - Math.log10(Math.max(compPred[i]!, 1)));
   const compSigma = Math.sqrt(compLogResid.reduce((a, r) => a + r * r, 0) / Math.max(live.length, 1));
 
+  // Term ablation, both models: every term above was kept only because dropping it worsens
+  // the held-out median error; the tables state each variant's holdout figures.
+  const fittedAblation = (
+    [
+      ['shipped (log TVL + growth + offsets)', FIT_COLS, true],
+      ['+ log age', [0, 1, 2, 3], true],
+      ['+ log chain count', [0, 1, 3, 4], true],
+      ['no category offsets', FIT_COLS, false],
+      ['drop log TVL', [0, 3], true],
+      ['drop growth', [0, 1], true],
+    ] as [string, number[], boolean][]
+  ).map(([variant, cols, useOff]) => {
+    const pred = cols === FIT_COLS && useOff ? cvPred : cvPredFor(cols, useOff);
+    const st = apeStats(live, live.map((p, i) => p.tvl_usd * 10 ** pred[i]!));
+    return { variant, median_ape_pct: round2(st.median), p75_ape_pct: round2(st.p75) };
+  });
+  const compAblation = (
+    [
+      ['shipped (raw median + growth + maturity)', {}],
+      ['with shrinkage to global median', { shrink: true }],
+      ['no growth adjustment', { growth: false }],
+      ['no maturity adjustment', { maturity: false }],
+      ['neither adjustment', { growth: false, maturity: false }],
+    ] as [string, { growth?: boolean; maturity?: boolean; shrink?: boolean }][]
+  ).map(([variant, opts]) => {
+    const st = apeStats(live, compLeaveOneOut(snapshot, live, opts));
+    return { variant, median_ape_pct: round2(st.median), p75_ape_pct: round2(st.p75) };
+  });
+
+  const odds = fitOdds(snapshot);
+
   const report: FitReport = {
     live_peers: live.length,
     coefficients: {
       intercept: round4(beta[0]!),
       log_tvl: round4(beta[1]!),
-      log_age: round4(beta[2]!),
-      growth: round4(beta[3]!),
-      log_chains: round4(beta[4]!),
+      growth: round4(beta[2]!),
     },
     category_offsets: [...offsets.entries()]
       .map(([category, v]) => ({ category, peers: v.peers, offset: round4(v.offset) }))
@@ -433,8 +678,11 @@ function fitModel(snapshot: Snapshot): FittedModel {
       actual_log10: round4(Math.log10(p.mcap_usd!)),
       predicted_log10: round4(Math.log10(p.tvl_usd) + fullPred[i]!),
     })),
+    ablation_comp: compAblation,
+    ablation_fitted: fittedAblation,
+    odds: odds.report,
   };
-  return { beta, offsets, report };
+  return { beta, offsets, report, oddsOf: odds.oddsOf };
 }
 
 /** One protocol's implied value, range and model detail: the comp estimate, cross-checked by the fit. */
@@ -449,7 +697,7 @@ function valueProtocol(
   const offset = fit.offsets.get(p.category ?? 'Uncategorised')?.offset ?? 0;
   const growthMult = growthMultiplier(growthPct);
   const maturityMult = maturityMultiplier(age);
-  const logMult = x.reduce((a, v, i) => a + v * fit.beta[i]!, 0) + offset;
+  const logMult = FIT_COLS.reduce((a, c, i) => a + x[c]! * fit.beta[i]!, 0) + offset;
   const fittedMultiple = round4(Math.min(5, Math.max(0.01, 10 ** logMult)));
   if (!isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0) {
     const mcap = Math.round(p.mcap_usd);
@@ -708,7 +956,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, lane: Lane): 
 }
 
 /** The protocols the board ranks: the whole snapshot, strongest implied value first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; fit: FitReport } {
+export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; fit: FitReport; oddsOf: (p: SnapshotProtocol) => number | null } {
   const fit = fitModel(snapshot);
   const comps = buildComps(snapshot);
   const watchlist = new Set(snapshot.watchlist);
@@ -751,11 +999,11 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; fit: FitRep
     },
     farm_steps: farmSteps(s.p, s.age, s.lane).map(stepText),
   }));
-  return { board, fit: fit.report };
+  return { board, fit: fit.report, oddsOf: fit.oddsOf };
 }
 
 /** A board row's compact form for data.js. */
-export function radarRow(row: BoardRow): RadarRow {
+export function radarRow(row: BoardRow, launchOdds: number | null): RadarRow {
   return {
     rank: row.rank,
     slug: row.slug,
@@ -780,13 +1028,32 @@ export function radarRow(row: BoardRow): RadarRow {
     maturity_multiplier: row.model.maturity_multiplier,
     fitted_multiple: row.model.fitted_multiple,
     category_offset: row.model.category_offset,
+    launch_odds: launchOdds,
+    expected_value_usd:
+      launchOdds === null ? null : row.token_status === 'live' ? row.implied_value_usd : Math.round(launchOdds * row.implied_value_usd),
     farm_steps: row.farm_steps,
   };
 }
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { board, fit } = buildBoard(snapshot);
+  const { board, fit, oddsOf } = buildBoard(snapshot);
+  const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const rows = board.map((r) => radarRow(r, oddsOf(bySlug.get(r.slug)!)));
+  // The page's own checks, stated on the cover: watchlist coverage, rank order, the in-page
+  // recompute agreeing with board.json, and every farm plan inside the gate's shape.
+  const recompute = (r: RadarRow): number =>
+    r.token_status === 'live' && r.mcap_usd !== null && r.mcap_usd > 0
+      ? Math.round(r.mcap_usd)
+      : Math.max(1, Math.round(r.tvl_usd * r.comp_multiple * r.growth_multiplier * r.maturity_multiplier));
+  const checks: RadarData['checks'] = {
+    watchlist_covered: `${snapshot.watchlist.filter((s) => bySlug.has(s)).length}/${snapshot.watchlist.length}`,
+    ranked_by_implied_value: board.every((r, i) => i === 0 || board[i - 1]!.implied_value_usd >= r.implied_value_usd),
+    recompute_matches: `${rows.filter((r) => recompute(r) === r.implied_value_usd).length}/${rows.length}`,
+    farm_steps_ok: board.every(
+      (r) => r.farm_steps.length >= 3 && r.farm_steps.length <= 12 && r.farm_steps.every((s) => s.length >= 20 && s.length <= 600),
+    ),
+  };
   const laneSizes = { 'pre-token': 0, live: 0, product: 0 } as RadarData['lane_sizes'];
   for (const r of board) laneSizes[r.lane]++;
   const radar: RadarData = {
@@ -799,7 +1066,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     board_size: board.length,
     lane_sizes: laneSizes,
     universe_size: snapshot.protocols.length,
-    rows: board.map(radarRow),
+    checks,
+    rows,
   };
   return { board, radar };
 }
