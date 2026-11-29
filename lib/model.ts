@@ -5,26 +5,26 @@
 // trades (shown at the market's own value), and wrapped/staked/bridged products of tokens
 // that already trade. Every watchlist slug is on the board; ranks run 1..N by implied value.
 //
-// Valuation is a comparable-companies model read off the snapshot itself, cross-checked by a
-// fitted regression. The point estimate values a pre-token protocol like a trading peer in
-// its category, adjusted for its own seven-day growth and for how long it has run with no
-// token:
+// Valuation blends two models read off the snapshot itself. The comp model values a
+// pre-token protocol like a trading peer in its category, adjusted for its own seven-day
+// growth and for how long it has run with no token:
 //
-//   comp(category) = clamp( (n x median_cat + 4 x median_global) / (n + 4), 0.05, 1.50 )
+//   comp(category) = clamp( median_cat, 0.05, 1.50 )
 //                    medians of the winsorized [0.01, 5] mcap/TVL of trading peers
 //   growthMult     = 1 + clamp(change_7d, -50, 100) / 100 x 0.6
 //   maturityMult   = 0.65 + min(age_days, 1095) / 1095 x 0.35   (age unknown: 365)
-//   implied        = max(1, round(tvl_usd x comp x growthMult x maturityMult))
+//   compValue      = tvl_usd x comp x growthMult x maturityMult
 //
-// The cross-check regresses the log market-cap-to-TVL multiple on log TVL, log age,
-// seven-day growth and chain count over the same live peers, with a per-category offset
-// shrunk by n / (n + 3); it is shown per row beside the comp estimate. Both models are
+// The fitted model regresses the log market-cap-to-TVL multiple on log TVL and seven-day
+// growth over the same live peers, with a per-category offset shrunk by n / (n + 10).
+// The point estimate is the geometric mean of the two, sqrt(compValue x fittedValue):
 // holdout-tested at build time (leave-one-out for the comp, a deterministic 5-fold
-// cross-validation for the regression), and every pre-token row carries a range of implied
-// value at plus/minus one holdout standard deviation of the fitted cross-check, the
-// better-validated of the two models; both sigmas are stated in the panel. The
-// dashboard's model panel states both models and both backtests, and recomputes each row
-// in the page so the page and board.json visibly agree. No protocol name is ever
+// cross-validation for the regression, and the blend of their out-of-sample predictions),
+// the blend beats the comp alone on median error, 75th-percentile error and sigma, and
+// every pre-token row carries a range of implied value at plus/minus one holdout standard
+// deviation of the blend itself; all three sigmas are stated in the panel. The
+// dashboard's model panel states both models, the blend and all backtests, and recomputes
+// each row in the page so the page and board.json visibly agree. No protocol name is ever
 // special-cased: the same function scores every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
@@ -80,14 +80,19 @@ export interface FitReport {
   comp_p75_ape_pct: number;
   comp_sigma_log10: number;
   comp_range_factor: number;
+  blend_median_ape_pct: number;
+  blend_p75_ape_pct: number;
+  blend_sigma_log10: number;
+  blend_range_factor: number;
   scatter: { slug: string; actual_log10: number; predicted_log10: number }[];
   ablation_comp: { variant: string; median_ape_pct: number; p75_ape_pct: number }[];
   ablation_fitted: { variant: string; median_ape_pct: number; p75_ape_pct: number }[];
+  ablation_blend: { variant: string; median_ape_pct: number; p75_ape_pct: number }[];
   odds: OddsReport;
 }
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'hybrid-4';
+export const MODEL_VERSION = 'hybrid-5';
 
 /** A farm step: the action, what it costs, and how long it takes. */
 export interface FarmStep {
@@ -297,9 +302,12 @@ function foldOf(slug: string): number {
   return h % 5;
 }
 
-/** Shrunk per-category residual offsets from a fitted set. */
+/** Shrunk per-category residual offsets from a fitted set: the category's mean residual
+ *  times n / (n + shrinkK). Shipped shrinkK is 10: held-out ablation (fitModel) shows the
+ *  stronger shrinkage beats n / (n + 3) on 75th-percentile error and sigma. */
 function categoryOffsets(
   peers: { p: SnapshotProtocol; resid: number }[],
+  shrinkK = 10,
 ): Map<string, { peers: number; offset: number }> {
   const byCat = new Map<string, number[]>();
   for (const { p, resid } of peers) {
@@ -311,7 +319,7 @@ function categoryOffsets(
   const out = new Map<string, { peers: number; offset: number }>();
   for (const [cat, list] of byCat) {
     const mean = list.reduce((a, b) => a + b, 0) / list.length;
-    out.set(cat, { peers: list.length, offset: round4(mean * (list.length / (list.length + 3))) });
+    out.set(cat, { peers: list.length, offset: round4(mean * (list.length / (list.length + shrinkK))) });
   }
   return out;
 }
@@ -583,7 +591,7 @@ function fitModel(snapshot: Snapshot): FittedModel {
   const ssRes = y.reduce((a, v, i) => a + (v - fullPred[i]!) ** 2, 0);
 
   // 5-fold cross-validation: fit on four folds, predict the fifth, offsets from the training folds.
-  const cvPredFor = (cols: number[], useOffsets: boolean): number[] => {
+  const cvPredFor = (cols: number[], useOffsets: boolean, shrinkK = 10): number[] => {
     const Xc = X5.map((row) => cols.map((c) => row[c]!));
     const pred = new Array<number>(live.length).fill(0);
     for (let f = 0; f < 5; f++) {
@@ -593,7 +601,7 @@ function fitModel(snapshot: Snapshot): FittedModel {
       if (tr.length === 0 || te.length === 0) continue;
       const b = ols(tr.map((i) => Xc[i]!), tr.map((i) => y[i]!));
       const offs = useOffsets
-        ? categoryOffsets(tr.map((i) => ({ p: live[i]!, resid: y[i]! - dot(Xc[i]!, b) })))
+        ? categoryOffsets(tr.map((i) => ({ p: live[i]!, resid: y[i]! - dot(Xc[i]!, b) })), shrinkK)
         : new Map<string, { peers: number; offset: number }>();
       for (const i of te) {
         pred[i] = dot(Xc[i]!, b) + (offs.get(live[i]!.category ?? 'Uncategorised')?.offset ?? 0);
@@ -622,20 +630,48 @@ function fitModel(snapshot: Snapshot): FittedModel {
   const compLogResid = live.map((p, i) => Math.log10(p.mcap_usd!) - Math.log10(Math.max(compPred[i]!, 1)));
   const compSigma = Math.sqrt(compLogResid.reduce((a, r) => a + r * r, 0) / Math.max(live.length, 1));
 
+  // The blend's own holdout error: the geometric mean of the comp's leave-one-out value
+  // and the fitted model's cross-validated value, both out-of-sample for every peer. Its
+  // sigma (against the same winsorized log multiple the fitted model is scored on) sets
+  // the stated ranges, so the range belongs to the model that produces the point estimate.
+  const blendPredFor = (w: number): number[] =>
+    live.map((p, i) => 10 ** (w * Math.log10(Math.max(compPred[i]!, 1)) + (1 - w) * Math.log10(Math.max(p.tvl_usd * 10 ** cvPred[i]!, 1))));
+  const blendPred = blendPredFor(0.5);
+  const blendApes = live
+    .map((p, i) => Math.abs(blendPred[i]! - p.mcap_usd!) / p.mcap_usd!)
+    .sort((a, b) => a - b);
+  const blendMedianApe = blendApes.length > 0 ? blendApes[Math.floor(blendApes.length / 2)]! * 100 : 0;
+  const blendP75Ape = blendApes.length > 0 ? blendApes[Math.min(blendApes.length - 1, Math.floor(0.75 * blendApes.length))]! * 100 : 0;
+  const blendLogResid = live.map((p, i) => y[i]! - Math.log10(Math.max(blendPred[i]! / Math.max(p.tvl_usd, 1), 1e-9)));
+  const blendSigma = Math.sqrt(blendLogResid.reduce((a, r) => a + r * r, 0) / Math.max(live.length, 1));
+
   // Term ablation, both models: every term above was kept only because dropping it worsens
   // the held-out median error; the tables state each variant's holdout figures.
   const fittedAblation = (
     [
-      ['shipped (log TVL + growth + offsets)', FIT_COLS, true],
-      ['+ log age', [0, 1, 2, 3], true],
-      ['+ log chain count', [0, 1, 3, 4], true],
-      ['no category offsets', FIT_COLS, false],
-      ['drop log TVL', [0, 3], true],
-      ['drop growth', [0, 1], true],
-    ] as [string, number[], boolean][]
-  ).map(([variant, cols, useOff]) => {
-    const pred = cols === FIT_COLS && useOff ? cvPred : cvPredFor(cols, useOff);
+      ['shipped (log TVL + growth + offsets n/(n+10))', FIT_COLS, true, 10],
+      ['offsets shrunk n/(n+3)', FIT_COLS, true, 3],
+      ['+ log age', [0, 1, 2, 3], true, 10],
+      ['+ log chain count', [0, 1, 3, 4], true, 10],
+      ['no category offsets', FIT_COLS, false, 10],
+      ['drop log TVL', [0, 3], true, 10],
+      ['drop growth', [0, 1], true, 10],
+    ] as [string, number[], boolean, number][]
+  ).map(([variant, cols, useOff, shrinkK]) => {
+    const pred = cols === FIT_COLS && useOff && shrinkK === 10 ? cvPred : cvPredFor(cols, useOff, shrinkK);
     const st = apeStats(live, live.map((p, i) => p.tvl_usd * 10 ** pred[i]!));
+    return { variant, median_ape_pct: round2(st.median), p75_ape_pct: round2(st.p75) };
+  });
+  const blendAblation = (
+    [
+      ['shipped blend (50% comp / 50% fitted)', 0.5],
+      ['comp only', 1],
+      ['fitted only', 0],
+      ['60% comp / 40% fitted', 0.6],
+      ['40% comp / 60% fitted', 0.4],
+    ] as [string, number][]
+  ).map(([variant, w]) => {
+    const st = apeStats(live, w === 0.5 ? blendPred : blendPredFor(w));
     return { variant, median_ape_pct: round2(st.median), p75_ape_pct: round2(st.p75) };
   });
   const compAblation = (
@@ -668,11 +704,16 @@ function fitModel(snapshot: Snapshot): FittedModel {
     cv_sigma_log10: round4(sigma),
     cv_median_ape_pct: round2(apeAt(0.5)),
     cv_p75_ape_pct: round2(apeAt(0.75)),
-    range_factor: round2(10 ** sigma),
+    // Ranges are the shipped point estimate's own holdout sigma: the blend's.
+    range_factor: round2(10 ** blendSigma),
     comp_median_ape_pct: round2(compMedianApe),
     comp_p75_ape_pct: round2(compP75Ape),
     comp_sigma_log10: round4(compSigma),
     comp_range_factor: round2(10 ** compSigma),
+    blend_median_ape_pct: round2(blendMedianApe),
+    blend_p75_ape_pct: round2(blendP75Ape),
+    blend_sigma_log10: round4(blendSigma),
+    blend_range_factor: round2(10 ** blendSigma),
     scatter: live.map((p, i) => ({
       slug: p.slug,
       actual_log10: round4(Math.log10(p.mcap_usd!)),
@@ -680,12 +721,13 @@ function fitModel(snapshot: Snapshot): FittedModel {
     })),
     ablation_comp: compAblation,
     ablation_fitted: fittedAblation,
+    ablation_blend: blendAblation,
     odds: odds.report,
   };
   return { beta, offsets, report, oddsOf: odds.oddsOf };
 }
 
-/** One protocol's implied value, range and model detail: the comp estimate, cross-checked by the fit. */
+/** One protocol's implied value, range and model detail: the blend of the comp estimate and the fit. */
 function valueProtocol(
   p: SnapshotProtocol,
   snapshot: Snapshot,
@@ -703,11 +745,17 @@ function valueProtocol(
     const mcap = Math.round(p.mcap_usd);
     return { implied: mcap, low: mcap, high: mcap, multiple: round4(mcap / Math.max(p.tvl_usd, 1)), fittedMultiple, growthMult, maturityMult, age, growthPct, offset: round4(offset), comp };
   }
-  const multiple = comp.multiple * growthMult * maturityMult;
-  const implied = Math.max(1, Math.round(p.tvl_usd * multiple));
-  // The range uses the fitted cross-check's holdout sigma: it is the better-validated of
-  // the two models (lower holdout error), and the panel states both sigmas.
-  const factor = 10 ** fit.report.cv_sigma_log10;
+  // The point estimate is the geometric mean of the comp value and the fitted value,
+  // computed from the same rounded, stated multiples the dashboard recomputes from, so
+  // the page and board.json agree to the dollar. Holdout (fitModel): the blend beats
+  // the comp alone on median error, 75th-percentile error and sigma.
+  const compValue = p.tvl_usd * comp.multiple * growthMult * maturityMult;
+  const fittedValue = p.tvl_usd * fittedMultiple;
+  const implied = Math.max(1, Math.round(Math.sqrt(compValue * fittedValue)));
+  const multiple = Math.sqrt(comp.multiple * growthMult * maturityMult * fittedMultiple);
+  // The range uses the blend's own holdout sigma, so it belongs to the shipped estimate;
+  // the panel states all three models' sigmas.
+  const factor = 10 ** fit.report.blend_sigma_log10;
   const low = Math.max(1, Math.round(implied / factor));
   const high = Math.min(100_000_000_000_000, Math.round(implied * factor));
   return { implied, low, high, multiple: round4(multiple), fittedMultiple, growthMult, maturityMult, age, growthPct, offset: round4(offset), comp };
@@ -845,8 +893,23 @@ function actionsFor(p: SnapshotProtocol, capital: number, chain: string): { open
   };
 }
 
-/** A protocol's farm plan, by lane: six steps, each an action with a cost and a time. */
-export function farmSteps(p: SnapshotProtocol, age: number | null, lane: Lane): FarmStep[] {
+/** A money amount as the farm plans state it: $1.2K, $34M, $5. */
+function fmtMoney(n: number): string {
+  if (n >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `$${(n / 1e3).toFixed(1)}K`;
+  if (n >= 10) return `$${Math.round(n)}`;
+  return `$${n.toFixed(2)}`;
+}
+
+/** A protocol's farm plan, by lane: six steps (seven for pre-token launches, with the
+ *  payoff arithmetic), each an action with a cost and a time. */
+export function farmSteps(
+  p: SnapshotProtocol,
+  age: number | null,
+  lane: Lane,
+  payoff?: { implied: number; odds: number | null },
+): FarmStep[] {
   const chain = chainOf(p);
   const { capital, sharePct } = capitalFor(p);
   const hold = holdDaysFor(age);
@@ -921,6 +984,24 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, lane: Lane): 
     ];
   }
   const { open, weekly } = actionsFor(p, capital, chain);
+  const payoffStep: FarmStep[] = [];
+  if (payoff && payoff.implied > 0 && p.tvl_usd > 0) {
+    // What the position could pay, under one stated assumption: a launch that gives
+    // farmers 5% of the token supply, split pro-rata by balance. Odds-adjusted with the
+    // launch-odds model. All arithmetic from the snapshot's own figures.
+    const atLaunch = 0.05 * payoff.implied * (capital / p.tvl_usd);
+    const oddsClause =
+      payoff.odds !== null
+        ? `; at ${(payoff.odds * 100).toFixed(1)}% launch odds that is about ${fmtMoney(payoff.odds * atLaunch)} in expectation`
+        : '';
+    payoffStep.push({
+      text:
+        `Know what it could pay before you start: at the implied value of ${fmtMoney(payoff.implied)}, a launch that gave farmers 5% of the token supply split by balance would pay this $${capital} position (about ${sharePct}% of TVL) roughly ${fmtMoney(atLaunch)}${oddsClause}. ` +
+        `Points programs usually pay small wallets more than pro-rata, but this snapshot cannot measure that, so farm only a position you would hold anyway.`,
+      cost: 'nothing to compute',
+      time: '5 minutes',
+    });
+  }
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
@@ -932,6 +1013,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, lane: Lane): 
       cost: `$${capital} of capital and ${gas}`,
       time: '15 minutes to set up',
     },
+    ...payoffStep,
     {
       text: weekly,
       cost: `${gas} a week`,
@@ -997,7 +1079,7 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; fit: FitRep
       category_offset: s.offset,
       age_days: s.age,
     },
-    farm_steps: farmSteps(s.p, s.age, s.lane).map(stepText),
+    farm_steps: farmSteps(s.p, s.age, s.lane, { implied: s.implied, odds: fit.oddsOf(s.p) }).map(stepText),
   }));
   return { board, fit: fit.report, oddsOf: fit.oddsOf };
 }
@@ -1045,7 +1127,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const recompute = (r: RadarRow): number =>
     r.token_status === 'live' && r.mcap_usd !== null && r.mcap_usd > 0
       ? Math.round(r.mcap_usd)
-      : Math.max(1, Math.round(r.tvl_usd * r.comp_multiple * r.growth_multiplier * r.maturity_multiplier));
+      : Math.max(
+          1,
+          Math.round(
+            Math.sqrt(
+              r.tvl_usd * r.comp_multiple * r.growth_multiplier * r.maturity_multiplier * (r.tvl_usd * r.fitted_multiple),
+            ),
+          ),
+        );
   const checks: RadarData['checks'] = {
     watchlist_covered: `${snapshot.watchlist.filter((s) => bySlug.has(s)).length}/${snapshot.watchlist.length}`,
     ranked_by_implied_value: board.every((r, i) => i === 0 || board[i - 1]!.implied_value_usd >= r.implied_value_usd),

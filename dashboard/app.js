@@ -1,12 +1,13 @@
 // Token Radar dashboard. It reads window.RADAR (written beside dashboard/ by main.ts) and renders
 // the ranked board in three lanes (pre-token launches, live tokens at market value, and products
 // of trading tokens), a filterable and sortable table with launch odds and expected value, a
-// per-protocol detail drawer with the comp model's inputs, the fitted cross-check, the launch
-// odds, the implied-value range and the farm plan, and the model panel: both value models'
-// backtests, the term-ablation tables, the regression coefficients and category offsets, the
-// launch-odds model with its calibration, and the actual-vs-predicted scatter for the live
-// peers. No network: every byte it shows is in data.js. The page recomputes each pre-token
-// row's implied value from the stated comp inputs and checks it against board.json's number.
+// per-protocol detail drawer with the comp model's inputs, the fitted cross-check, the blend
+// that is the point estimate, the launch odds, the implied-value range and the farm plan, and
+// the model panel: both value models' and the blend's backtests, the term-ablation tables, the
+// regression coefficients and category offsets, the launch-odds model with its calibration, and
+// the actual-vs-predicted scatter for the live peers. No network: every byte it shows is in
+// data.js. The page recomputes each pre-token row's implied value from the stated model inputs
+// and checks it against board.json's number.
 (function () {
   'use strict';
 
@@ -22,8 +23,8 @@
     category: params.get('category') || 'all',
     chain: params.get('chain') || 'all',
     watchlistOnly: params.get('watchlist') === '1',
-    sort: 'implied_value_usd',
-    dir: -1,
+    sort: params.get('sort') || 'implied_value_usd',
+    dir: params.get('dir') === '1' ? 1 : -1,
     selected: params.get('detail') || null,
     showModel: params.get('model') === '1',
   };
@@ -54,12 +55,14 @@
     return n === null || n === undefined || !isFinite(n) ? '—' : (n * 100).toFixed(1) + '%';
   }
 
-  // Identical arithmetic to lib/model.ts valueProtocol(): TVL x the category comp multiple
-  // x the growth adjustment x the maturity adjustment, so the page's number and
-  // board.json's number agree to the dollar.
+  // Identical arithmetic to lib/model.ts valueProtocol(): the geometric mean of the comp
+  // value (TVL x comp multiple x growth x maturity) and the fitted value (TVL x fitted
+  // multiple), so the page's number and board.json's number agree to the dollar.
   function impliedOf(row) {
     if (row.token_status === 'live' && row.mcap_usd && row.mcap_usd > 0) return Math.round(row.mcap_usd);
-    return Math.max(1, Math.round(row.tvl_usd * row.comp_multiple * row.growth_multiplier * row.maturity_multiplier));
+    var compValue = row.tvl_usd * row.comp_multiple * row.growth_multiplier * row.maturity_multiplier;
+    var fittedValue = row.tvl_usd * row.fitted_multiple;
+    return Math.max(1, Math.round(Math.sqrt(compValue * fittedValue)));
   }
 
   function el(tag, attrs) {
@@ -147,7 +150,7 @@
       ['Live lane', DATA.lane_sizes.live + ' trading'],
       ['Product lane', DATA.lane_sizes.product + ' wrapped / staked / bridged'],
       ['Model peers', fit.live_peers + ' live protocols'],
-      ['Comp holdout error', 'median ' + fit.comp_median_ape_pct + '% (leave-one-out)'],
+      ['Blend holdout error', 'median ' + fit.blend_median_ape_pct + '% (out-of-sample)'],
     ];
     if (top) items.push(['Top pre-token', top.name + ' · ' + fmtUsd(top.implied_value_usd)]);
     var wrap = el('div', { class: 'stats' });
@@ -162,13 +165,13 @@
   function modelStrip() {
     var fit = DATA.fit;
     var text =
-      'implied = TVL × comp(category) × (1 + growth7d × 0.6) × maturity(age)' +
-      ' · comp = median mcap/TVL of ' + fit.live_peers + ' trading peers' +
-      ' · comp leave-one-out error ' + fit.comp_median_ape_pct + '%' +
-      ' · fitted cross-check CV error ' + fit.cv_median_ape_pct + '%' +
+      'implied = √(comp value × fitted value) · comp = TVL × median mcap/TVL of ' + fit.live_peers +
+      ' trading peers × (1 + growth7d × 0.6) × maturity(age)' +
+      ' · blend holdout error ' + fit.blend_median_ape_pct + '% (comp alone ' + fit.comp_median_ape_pct +
+      '%, fitted alone ' + fit.cv_median_ape_pct + '%)' +
       ' · launch odds CV AUC ' + fit.odds.cv_auc +
       ' · every term tested held-out (see panel)' +
-      ' · ranges are ±1σ (×/÷' + fit.range_factor + ')';
+      ' · ranges are ±1σ of the blend (×/÷' + fit.range_factor + ')';
     return el('div', { class: 'model-strip' },
       el('span', { text: text }),
       el('button', {
@@ -257,23 +260,27 @@
     var fit = DATA.fit;
     var c = fit.coefficients;
     var wrap = el('section', { class: 'panel', 'aria-label': 'Model fit and backtest' });
-    wrap.appendChild(el('h2', { text: 'Model ' + DATA.model_version + ' — comp estimate, fitted cross-check, both backtested' }));
+    wrap.appendChild(el('h2', { text: 'Model ' + DATA.model_version + ' — comp and fitted models, blended, all backtested' }));
     wrap.appendChild(el('p', { class: 'panel-note', text:
-      'The point estimate values a pre-token protocol like a trading peer in its category: the ' +
-      'category comp is the median market-cap-to-TVL multiple of the ' + fit.live_peers + ' protocols whose ' +
-      'token already trades (winsorized, clamped to [0.05, 1.50]), adjusted by the protocol\u2019s own 7-day ' +
-      'growth (x0.6) and by how long it has run with no token (0.65 rising to 1.0 over three years). ' +
-      'Leave-one-out over the live peers measures its holdout error below. The cross-check regresses the ' +
-      'log multiple on log TVL and growth with shrunk category offsets, holdout-tested by a deterministic ' +
-      '5-fold cross-validation; its coefficients and scatter are below, and each row shows its fitted value ' +
-      'beside the comp estimate. Every term in both models — and in the launch-odds model — was tested ' +
-      'held-out; the ablation tables state each variant\u2019s figures. Two terms worsened both the median ' +
-      'and the 75th-percentile holdout error and were dropped: shrinkage of the comp toward the global ' +
-      'median, and log age in the cross-check. Log chain count (cross-check) and log TVL (odds) were also ' +
-      'dropped on the same held-out evidence. Ranges use the fitted model\u2019s holdout sigma (x/\u00f7' +
-      fit.range_factor + '), the better-validated of the two; the comp\u2019s own leave-one-out sigma is ' +
-      'x/\u00f7' + fit.comp_range_factor + '. Market caps are hard to predict from TVL alone — the honest ' +
-      'error is large, and the ranges say so.' }));
+      'The point estimate is the geometric mean of two models read off this snapshot. The comp model ' +
+      'values a pre-token protocol like a trading peer in its category: the category comp is the median ' +
+      'market-cap-to-TVL multiple of the ' + fit.live_peers + ' protocols whose token already trades ' +
+      '(winsorized, clamped to [0.05, 1.50]), adjusted by the protocol\u2019s own 7-day growth (x0.6) and by ' +
+      'how long it has run with no token (0.65 rising to 1.0 over three years); leave-one-out over the ' +
+      'live peers measures its holdout error. The fitted model regresses the log multiple on log TVL and ' +
+      'growth with category offsets shrunk by n/(n+10), holdout-tested by a deterministic 5-fold ' +
+      'cross-validation. The blend of their out-of-sample predictions beats the comp alone on median ' +
+      'error (' + fit.blend_median_ape_pct + '% vs ' + fit.comp_median_ape_pct + '%), 75th-percentile error ' +
+      'and sigma; the fitted model alone is slightly better still on holdout error, but its estimates for ' +
+      'the largest protocols rest almost entirely on the log-TVL term, so the blend keeps every estimate ' +
+      'anchored to what trading peers in the same category are actually worth — including where a ' +
+      'category comp rests on a single peer — at that small stated cost. Every term in both models, the ' +
+      'blend weights, and the launch-odds model were tested held-out; the ablation tables state each ' +
+      'variant\u2019s figures. Dropped on held-out evidence: shrinkage of the comp toward the global median, ' +
+      'log age and log chain count in the fitted model, log TVL in the odds model. Ranges use the ' +
+      'blend\u2019s own holdout sigma (x/\u00f7' + fit.range_factor + '); the comp\u2019s leave-one-out sigma is ' +
+      'x/\u00f7' + fit.comp_range_factor + ' and the fitted model\u2019s is x/\u00f7' + (Math.round(Math.pow(10, fit.cv_sigma_log10) * 100) / 100) +
+      '. Market caps are hard to predict from TVL alone — the honest error is large, and the ranges say so.' }));
     var coefRows = [
       ['Intercept', c.intercept],
       ['log10(TVL)', c.log_tvl],
@@ -288,14 +295,18 @@
     coefTable.appendChild(coefBody);
     var btRows = [
       ['Live peers', String(fit.live_peers)],
+      ['Blend median APE (point estimate)', fit.blend_median_ape_pct + '%'],
+      ['Blend 75th-pct APE', fit.blend_p75_ape_pct + '%'],
+      ['Blend σ (log10)', String(fit.blend_sigma_log10)],
       ['Comp LOO median APE', fit.comp_median_ape_pct + '%'],
       ['Comp LOO 75th-pct APE', fit.comp_p75_ape_pct + '%'],
       ['Comp LOO σ (log10)', String(fit.comp_sigma_log10)],
       ['Fitted CV median APE', fit.cv_median_ape_pct + '%'],
       ['Fitted CV 75th-pct APE', fit.cv_p75_ape_pct + '%'],
+      ['Fitted CV σ (log10)', String(fit.cv_sigma_log10)],
       ['Fitted in-sample R²', String(fit.r2_in_sample)],
       ['Fitted holdout R²', String(fit.cv_r2)],
-      ['Range factor (±1σ)', '×/÷' + fit.range_factor],
+      ['Range factor (±1σ, blend)', '×/÷' + fit.range_factor],
     ];
     var btTable = el('table', { class: 'mini' },
       el('thead', null, el('tr', null, el('th', { text: 'Backtest' }), el('th', { text: 'Value' }))));
@@ -330,8 +341,9 @@
     }
     wrap.appendChild(el('h3', { text: 'Term ablation — every term tested held-out' }));
     wrap.appendChild(el('div', { class: 'panel-grid' },
+      el('div', null, el('h3', { text: 'Blend weights (out-of-sample)' }), ablationTable(fit.ablation_blend)),
       el('div', null, el('h3', { text: 'Comp model (leave-one-out)' }), ablationTable(fit.ablation_comp)),
-      el('div', null, el('h3', { text: 'Fitted cross-check (5-fold CV)' }), ablationTable(fit.ablation_fitted))));
+      el('div', null, el('h3', { text: 'Fitted model (5-fold CV)' }), ablationTable(fit.ablation_fitted))));
     var odds = fit.odds;
     var oc = odds.coefficients;
     wrap.appendChild(el('h3', { text: 'Launch odds — logistic model, holdout-tested' }));
@@ -379,6 +391,34 @@
       el('div', null, el('h3', { text: 'Odds coefficients (logit)' }), oddsCoefTable),
       el('div', null, el('h3', { text: 'Odds calibration (held-out)' }), calTable),
       el('div', null, el('h3', { text: 'Odds term ablation (5-fold CV)' }), oddsAblTable)));
+    // Where the pre-token value sits: TVL, count and total implied value by category,
+    // computed in the page from the same rows the board shows.
+    var byCat = {};
+    DATA.rows.forEach(function (r) {
+      if (r.lane !== 'pre-token') return;
+      var c = r.category || 'Uncategorised';
+      if (!byCat[c]) byCat[c] = { n: 0, tvl: 0, implied: 0, ev: 0 };
+      byCat[c].n += 1;
+      byCat[c].tvl += r.tvl_usd;
+      byCat[c].implied += r.implied_value_usd;
+      byCat[c].ev += r.expected_value_usd || 0;
+    });
+    var catRows = Object.keys(byCat).map(function (c) { return { c: c, v: byCat[c] }; })
+      .sort(function (a, b) { return b.v.implied - a.v.implied; }).slice(0, 12);
+    var catTable = el('table', { class: 'mini' },
+      el('thead', null, el('tr', null,
+        el('th', { text: 'Category (pre-token lane)' }), el('th', { text: 'Protocols' }),
+        el('th', { text: 'TVL' }), el('th', { text: 'Implied value' }), el('th', { text: 'Expected value' }))));
+    var catBody = el('tbody');
+    catRows.forEach(function (r) {
+      catBody.appendChild(el('tr', null,
+        el('td', { text: r.c }), el('td', { text: String(r.v.n) }),
+        el('td', { text: fmtUsd(r.v.tvl) }), el('td', { text: fmtUsd(r.v.implied) }),
+        el('td', { text: fmtUsd(r.v.ev) })));
+    });
+    catTable.appendChild(catBody);
+    wrap.appendChild(el('h3', { text: 'Where the pre-token value sits, by category' }));
+    wrap.appendChild(catTable);
     return wrap;
   }
 
@@ -527,8 +567,9 @@
       ['Comp multiple', fmtX(row.comp_multiple) + ' from ' + row.comp_peers + ' trading peer' + (row.comp_peers === 1 ? '' : 's')],
       ['Growth adjustment', '×' + row.growth_multiplier + ' (7-day ' + fmtPct(row.change_7d) + ')'],
       ['Maturity adjustment', '×' + row.maturity_multiplier + ' (age ' + fmtAge(row.age_days) + ')'],
-      ['Effective multiple', fmtX(row.multiple)],
-      ['Fitted cross-check', fmtX(row.fitted_multiple) + ' → ' + fmtUsd(row.tvl_usd * row.fitted_multiple)],
+      ['Comp estimate', fmtUsd(row.tvl_usd * row.comp_multiple * row.growth_multiplier * row.maturity_multiplier)],
+      ['Fitted estimate', fmtX(row.fitted_multiple) + ' → ' + fmtUsd(row.tvl_usd * row.fitted_multiple)],
+      ['Point estimate (blend)', '√(comp × fitted) → ' + fmtUsd(row.implied_value_usd) + ' · effective ' + fmtX(row.multiple)],
       ['Launch odds', row.lane === 'live' ? 'launched' : row.launch_odds === null ? 'n/a (product of a trading token)' : fmtOdds(row.launch_odds) + ' (CV AUC ' + DATA.fit.odds.cv_auc + ')'],
       ['Expected value', row.expected_value_usd === null ? 'n/a' : fmtFull(row.expected_value_usd) + (row.lane === 'live' ? ' (market value)' : ' (odds × implied)')],
       ['Page recompute', agrees ? '✓ matches board.json (' + fmtFull(recomputed) + ')' : '✗ page ' + fmtFull(recomputed) + ' vs board ' + fmtFull(row.implied_value_usd)],
@@ -544,8 +585,9 @@
     row.farm_steps.forEach(function (s) { ol.appendChild(el('li', { text: s })); });
     wrap.appendChild(ol);
     wrap.appendChild(el('p', { class: 'fine', text:
-      'Implied value is a model estimate from the snapshot\u2019s own figures, not a promise: the comp ' +
-      'model\u2019s leave-one-out median error is ' + DATA.fit.comp_median_ape_pct + '%. Farm at your own risk; never pay to claim.' }));
+      'Implied value is a model estimate from the snapshot\u2019s own figures, not a promise: the blend\u2019s ' +
+      'out-of-sample median error is ' + DATA.fit.blend_median_ape_pct + '% (comp alone ' +
+      DATA.fit.comp_median_ape_pct + '%, fitted alone ' + DATA.fit.cv_median_ape_pct + '%). Farm at your own risk; never pay to claim.' }));
     return wrap;
   }
 

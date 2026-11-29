@@ -12,15 +12,20 @@ dashboard to `/output`: a board ranked by implied value, a detail view with
 the model's inputs and a farm plan for each protocol, and a separate Live
 token view for the protocols that already trade.
 
-The value model (`hybrid-4`) reads its multiples off the snapshot itself: each
-category's comp is the median market-cap-to-TVL ratio of its trading peers,
-clamped to [0.05x, 1.50x]; implied value = TVL x comp x growth (seven-day
-change) x maturity (time run with no token), cross-checked by a fitted
-regression. A logistic launch-odds model adds expected value (odds x implied).
-Every term in all three models was tested held-out (leave-one-out / 5-fold
-CV); terms that worsened the holdout error were dropped, and the dashboard's
-model panel states each ablation variant's figures. The dashboard recomputes
-every row from the same figures and checks it against `board.json`.
+The value model (`hybrid-5`) reads its multiples off the snapshot itself and
+blends two estimates: a comp model (each category's median market-cap-to-TVL
+ratio of its trading peers, clamped to [0.05x, 1.50x], times growth from the
+seven-day change and maturity from time run with no token) and a fitted
+regression of the log multiple on log TVL and growth with shrunk category
+offsets. The point estimate is their geometric mean, which beats the comp
+alone on every holdout metric; ranges use the blend's own holdout sigma. A
+logistic launch-odds model adds expected value (odds x implied), and each
+pre-token farm plan states what the position could pay under a stated
+farmer-allocation assumption. Every term in all three models and the blend
+weights were tested held-out (leave-one-out / 5-fold CV); terms that worsened
+the holdout error were dropped, and the dashboard's model panel states each
+ablation variant's figures. The dashboard recomputes every row from the same
+figures and checks it against `board.json`.
 
 ## Run it
 
