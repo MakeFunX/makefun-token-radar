@@ -5,20 +5,26 @@
 // trades (shown at the market's own value), and wrapped/staked/bridged products of tokens
 // that already trade. Every watchlist slug is on the board; ranks run 1..N by implied value.
 //
-// Valuation is a fitted model, not a hand-set multiple. On the snapshot's own live-token
-// protocols we regress the log market-cap-to-TVL multiple on log TVL, log age, seven-day
-// growth and chain count, then add a per-category offset shrunk toward zero by peer count:
+// Valuation is a comparable-companies model read off the snapshot itself, cross-checked by a
+// fitted regression. The point estimate values a pre-token protocol like a trading peer in
+// its category, adjusted for its own seven-day growth and for how long it has run with no
+// token:
 //
-//   log10(mcap / TVL) = b0 + b1*log10(TVL) + b2*log10(age_days + 30)
-//                       + b3*clamp(change_7d, -50, 100)/100 + b4*log10(chains)
-//                       + offset(category),  offset shrunk by n / (n + 3)
-//   implied = TVL * 10^prediction,  multiple clamped to [0.01, 5]
+//   comp(category) = clamp( (n x median_cat + 4 x median_global) / (n + 4), 0.05, 1.50 )
+//                    medians of the winsorized [0.01, 5] mcap/TVL of trading peers
+//   growthMult     = 1 + clamp(change_7d, -50, 100) / 100 x 0.6
+//   maturityMult   = 0.65 + min(age_days, 1095) / 1095 x 0.35   (age unknown: 365)
+//   implied        = max(1, round(tvl_usd x comp x growthMult x maturityMult))
 //
-// The fit is holdout-tested at build time: a deterministic 5-fold cross-validation over the
-// live set reports its own median absolute percentage error and residual spread, and every
-// pre-token row carries a range of implied value at plus/minus one CV standard deviation.
-// The dashboard's model panel states the coefficients and the backtest, and recomputes each
-// row in the page so the page and board.json visibly agree. No protocol name is ever
+// The cross-check regresses the log market-cap-to-TVL multiple on log TVL, log age,
+// seven-day growth and chain count over the same live peers, with a per-category offset
+// shrunk by n / (n + 3); it is shown per row beside the comp estimate. Both models are
+// holdout-tested at build time (leave-one-out for the comp, a deterministic 5-fold
+// cross-validation for the regression), and every pre-token row carries a range of implied
+// value at plus/minus one holdout standard deviation of the fitted cross-check, the
+// better-validated of the two models; both sigmas are stated in the panel. The
+// dashboard's model panel states both models and both backtests, and recomputes each row
+// in the page so the page and board.json visibly agree. No protocol name is ever
 // special-cased: the same function scores every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
@@ -59,11 +65,14 @@ export interface FitReport {
   cv_p75_ape_pct: number;
   range_factor: number;
   comp_median_ape_pct: number;
+  comp_p75_ape_pct: number;
+  comp_sigma_log10: number;
+  comp_range_factor: number;
   scatter: { slug: string; actual_log10: number; predicted_log10: number }[];
 }
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'fit-2';
+export const MODEL_VERSION = 'hybrid-3';
 
 /** A farm step: the action, what it costs, and how long it takes. */
 export interface FarmStep {
@@ -96,6 +105,9 @@ export interface BoardRow {
     multiple: number;
     comp_multiple: number;
     comp_peers: number;
+    growth_multiplier: number;
+    maturity_multiplier: number;
+    fitted_multiple: number;
     log_tvl: number;
     log_age: number;
     growth_pct: number;
@@ -126,6 +138,9 @@ export interface RadarRow {
   multiple: number;
   comp_multiple: number;
   comp_peers: number;
+  growth_multiplier: number;
+  maturity_multiplier: number;
+  fitted_multiple: number;
   category_offset: number;
   farm_steps: string[];
 }
@@ -305,6 +320,34 @@ function buildComps(snapshot: Snapshot): Map<string, { peers: number; multiple: 
   return comps;
 }
 
+/** The comp model's growth adjustment: 1 + clamped 7-day growth x 0.6. */
+function growthMultiplier(growthPct: number): number {
+  return round4(1 + (growthPct / 100) * 0.6);
+}
+
+/** The comp model's maturity adjustment: 0.65 rising to 1.0 over three years with no token. */
+function maturityMultiplier(age: number | null): number {
+  return round4(0.65 + (Math.min(age ?? 365, 1095) / 1095) * 0.35);
+}
+
+/** Leave-one-out comp predictions for the live peers: each peer valued from the others. */
+function compLeaveOneOut(snapshot: Snapshot, live: SnapshotProtocol[]): number[] {
+  const ratios = live.map((p) => Math.min(5, Math.max(0.01, p.mcap_usd! / p.tvl_usd)));
+  return live.map((p, i) => {
+    const others = ratios.filter((_, j) => j !== i);
+    const globalMedian = others.length > 0 ? median(others) : 0.2;
+    const catOthers = live
+      .map((q, j) => ({ q, r: ratios[j]! }))
+      .filter(({ q }, j) => j !== i && (q.category ?? 'Uncategorised') === (p.category ?? 'Uncategorised'))
+      .map(({ r }) => r);
+    const raw = catOthers.length > 0 ? median(catOthers) : null;
+    const shrunk = raw === null ? globalMedian : (catOthers.length * raw + 4 * globalMedian) / (catOthers.length + 4);
+    const comp = Math.min(1.5, Math.max(0.05, shrunk));
+    const { age, growthPct } = features(p, snapshot.as_of);
+    return p.tvl_usd * comp * growthMultiplier(growthPct) * maturityMultiplier(age);
+  });
+}
+
 interface FittedModel {
   beta: number[];
   offsets: Map<string, { peers: number; offset: number }>;
@@ -351,12 +394,17 @@ function fitModel(snapshot: Snapshot): FittedModel {
     .sort((a, b) => a - b);
   const apeAt = (q: number): number => apes[Math.min(apes.length - 1, Math.floor(q * apes.length))]! * 100;
 
-  // The comp cross-check's own leave-one-out error, for an honest comparison in the panel.
-  const comps = buildComps(snapshot);
+  // The comp model's own leave-one-out error: each peer is predicted from its category's
+  // other peers (and the global median of the rest), so the stated error and the range
+  // factor are honest holdout figures for the model that produces the point estimates.
+  const compPred = compLeaveOneOut(snapshot, live);
   const compApes = live
-    .map((p) => Math.abs(p.tvl_usd * comps.get(p.category ?? 'Uncategorised')!.multiple - p.mcap_usd!) / p.mcap_usd!)
+    .map((p, i) => Math.abs(compPred[i]! - p.mcap_usd!) / p.mcap_usd!)
     .sort((a, b) => a - b);
   const compMedianApe = compApes.length > 0 ? compApes[Math.floor(compApes.length / 2)]! * 100 : 0;
+  const compP75Ape = compApes.length > 0 ? compApes[Math.min(compApes.length - 1, Math.floor(0.75 * compApes.length))]! * 100 : 0;
+  const compLogResid = live.map((p, i) => Math.log10(p.mcap_usd!) - Math.log10(Math.max(compPred[i]!, 1)));
+  const compSigma = Math.sqrt(compLogResid.reduce((a, r) => a + r * r, 0) / Math.max(live.length, 1));
 
   const report: FitReport = {
     live_peers: live.length,
@@ -377,6 +425,9 @@ function fitModel(snapshot: Snapshot): FittedModel {
     cv_p75_ape_pct: round2(apeAt(0.75)),
     range_factor: round2(10 ** sigma),
     comp_median_ape_pct: round2(compMedianApe),
+    comp_p75_ape_pct: round2(compP75Ape),
+    comp_sigma_log10: round4(compSigma),
+    comp_range_factor: round2(10 ** compSigma),
     scatter: live.map((p, i) => ({
       slug: p.slug,
       actual_log10: round4(Math.log10(p.mcap_usd!)),
@@ -386,27 +437,32 @@ function fitModel(snapshot: Snapshot): FittedModel {
   return { beta, offsets, report };
 }
 
-/** One protocol's implied value, range and model detail under the fitted model. */
+/** One protocol's implied value, range and model detail: the comp estimate, cross-checked by the fit. */
 function valueProtocol(
   p: SnapshotProtocol,
   snapshot: Snapshot,
   fit: FittedModel,
   comps: Map<string, { peers: number; multiple: number }>,
-): { implied: number; low: number; high: number; multiple: number; age: number | null; growthPct: number; offset: number; comp: { peers: number; multiple: number } } {
+): { implied: number; low: number; high: number; multiple: number; fittedMultiple: number; growthMult: number; maturityMult: number; age: number | null; growthPct: number; offset: number; comp: { peers: number; multiple: number } } {
   const { x, age, growthPct } = features(p, snapshot.as_of);
   const comp = comps.get(p.category ?? 'Uncategorised')!;
   const offset = fit.offsets.get(p.category ?? 'Uncategorised')?.offset ?? 0;
+  const growthMult = growthMultiplier(growthPct);
+  const maturityMult = maturityMultiplier(age);
+  const logMult = x.reduce((a, v, i) => a + v * fit.beta[i]!, 0) + offset;
+  const fittedMultiple = round4(Math.min(5, Math.max(0.01, 10 ** logMult)));
   if (!isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0) {
     const mcap = Math.round(p.mcap_usd);
-    return { implied: mcap, low: mcap, high: mcap, multiple: round4(mcap / Math.max(p.tvl_usd, 1)), age, growthPct, offset: round4(offset), comp };
+    return { implied: mcap, low: mcap, high: mcap, multiple: round4(mcap / Math.max(p.tvl_usd, 1)), fittedMultiple, growthMult, maturityMult, age, growthPct, offset: round4(offset), comp };
   }
-  const logMult = x.reduce((a, v, i) => a + v * fit.beta[i]!, 0) + offset;
-  const multiple = Math.min(5, Math.max(0.01, 10 ** logMult));
+  const multiple = comp.multiple * growthMult * maturityMult;
   const implied = Math.max(1, Math.round(p.tvl_usd * multiple));
+  // The range uses the fitted cross-check's holdout sigma: it is the better-validated of
+  // the two models (lower holdout error), and the panel states both sigmas.
   const factor = 10 ** fit.report.cv_sigma_log10;
   const low = Math.max(1, Math.round(implied / factor));
   const high = Math.min(100_000_000_000_000, Math.round(implied * factor));
-  return { implied, low, high, multiple: round4(multiple), age, growthPct, offset: round4(offset), comp };
+  return { implied, low, high, multiple: round4(multiple), fittedMultiple, growthMult, maturityMult, age, growthPct, offset: round4(offset), comp };
 }
 
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
@@ -684,6 +740,9 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; fit: FitRep
       multiple: s.multiple,
       comp_multiple: s.comp.multiple,
       comp_peers: s.comp.peers,
+      growth_multiplier: s.growthMult,
+      maturity_multiplier: s.maturityMult,
+      fitted_multiple: s.fittedMultiple,
       log_tvl: round4(Math.log10(Math.max(s.p.tvl_usd, 1))),
       log_age: round4(Math.log10((s.age ?? 365) + 30)),
       growth_pct: s.growthPct,
@@ -717,6 +776,9 @@ export function radarRow(row: BoardRow): RadarRow {
     multiple: row.model.multiple,
     comp_multiple: row.model.comp_multiple,
     comp_peers: row.model.comp_peers,
+    growth_multiplier: row.model.growth_multiplier,
+    maturity_multiplier: row.model.maturity_multiplier,
+    fitted_multiple: row.model.fitted_multiple,
     category_offset: row.model.category_offset,
     farm_steps: row.farm_steps,
   };
